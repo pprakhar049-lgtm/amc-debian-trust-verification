@@ -1,0 +1,235 @@
+name: Ubuntu Debian keyring trust bootstrap
+on:
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: public-debian-trust-single
+  cancel-in-progress: false
+jobs:
+  bootstrap:
+    if: github.repository == 'pprakhar049-lgtm/amc-debian-trust-verification' && github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash --noprofile --norc -euo pipefail {0}
+    steps:
+      - name: Authenticate public metadata only
+        run: |
+          work=$(mktemp -d)
+          trap 'rm -rf -- "$work"' EXIT
+          cd "$work"
+          cat > bootstrap.py <<'PY'
+          """Public Ubuntu-to-Debian archive-keyring metadata bootstrap."""
+          import datetime as dt
+          import email.utils
+          import hashlib
+          import io
+          import json
+          import lzma
+          import os
+          import pathlib
+          import re
+          import subprocess
+          import sys
+          import tarfile
+          import tempfile
+          import urllib.request
+          
+          class Blocked(Exception): pass
+          class Failed(Exception): pass
+          
+          def require(value, message):
+              if not value:
+                  raise Blocked(message)
+          
+          def checked(data, spec):
+              require(isinstance(spec.get('sha256'), str) and re.fullmatch('[a-f0-9]{64}', spec['sha256']), 'missing hash lock')
+              require(isinstance(spec.get('size'), int) and 0 < spec['size'] <= 100*1024*1024, 'missing size lock')
+              if len(data) != spec['size'] or hashlib.sha256(data).hexdigest() != spec['sha256']:
+                  raise Failed('size/hash mismatch')
+              return data
+          
+          def records(text):
+              result=[]
+              for stanza in text.strip().split('\n\n'):
+                  row={}; previous=None
+                  for line in stanza.splitlines():
+                      if line.startswith((' ', '\t')):
+                          require(previous is not None, 'orphan continuation')
+                          row[previous] += '\n'+line[1:]
+                      else:
+                          require(':' in line, 'incomplete metadata')
+                          key,value=line.split(':',1); value=value.lstrip(' ')
+                          require(key not in row, 'duplicate field')
+                          row[key]=value; previous=key
+                  if row: result.append(row)
+              return result
+          
+          def unique(rows, expected):
+              hits=[r for r in rows if r.get('Package')==expected['Package']]
+              require(len(hits)==1, 'missing/ambiguous package')
+              row=hits[0]
+              for field in ('Version','Architecture','SHA256'):
+                  require(row.get(field)==expected[field], 'package drift: '+field)
+              require(row['Architecture'] in ('amd64','all'), 'unexpected architecture')
+              return row
+          
+          def valid_status(code, status, accepted):
+              require(accepted and all(re.fullmatch('[A-F0-9]{40}', x) for x in accepted), 'missing signer identity')
+              if code or re.search(r'\b(BADSIG|ERRSIG|NO_PUBKEY|REVKEYSIG|EXPKEYSIG|EXPSIG|FAILURE)\b',status):
+                  raise Failed('signature failure')
+              vals=[line.split()[2:] for line in status.splitlines() if line.startswith('[GNUPG:] VALIDSIG ')]
+              require(vals, 'missing VALIDSIG')
+              for fields in vals:
+                  require(len(fields)>=10, 'incomplete signature status')
+                  require(fields[0] in accepted or fields[9] in accepted, 'unexpected signer')
+                  require(fields[7] in ('8','9','10','11'), 'unapproved signature hash algorithm')
+          
+          class Fetcher:
+              def __init__(self, hosts): self.hosts=set(hosts); self.total=0
+              def get(self, spec):
+                  from urllib.parse import urlsplit
+                  url=spec['url']; u=urlsplit(url)
+                  require(u.scheme=='https' and u.hostname in self.hosts and not u.username and not u.password and not u.fragment, 'URL outside scope')
+                  checked(b'', dict(spec, size=0)) if not spec.get('sha256') else None
+                  require(isinstance(spec.get('size'),int) and 0 < spec['size']<=50*1024*1024,'fetch size cap')
+                  # Redirects are prohibited, including redirects to unreviewed hosts.
+                  class NoRedirect(urllib.request.HTTPRedirectHandler):
+                      def redirect_request(self,*args,**kwargs): return None
+                  with urllib.request.build_opener(NoRedirect).open(url,timeout=20) as response:
+                      data=response.read(spec['size']+1)
+                  self.total+=len(data); require(self.total<=150*1024*1024,'aggregate cap')
+                  checked(data,spec)
+                  print(json.dumps({'url':url,'bytes':len(data),'sha256':spec['sha256']}))
+                  return data
+          
+          def run(args):
+              print(json.dumps({'command':args}))
+              return subprocess.run(args, capture_output=True,text=True,timeout=30,env={'PATH':'/usr/bin:/bin','LC_ALL':'C','HOME':os.getcwd()})
+          
+          def signature(data, keyring, accepted, folder, name):
+              src=folder/(name+'.InRelease'); out=folder/(name+'.Release')
+              src.write_bytes(data)
+              proc=run(['/usr/bin/gpgv','--homedir',str(folder),'--status-fd','1','--keyring',str(keyring),'--output',str(out),str(src)])
+              print(proc.stdout); print(proc.stderr)
+              valid_status(proc.returncode,proc.stdout,accepted)
+              release=records(out.read_text())[0]
+              now=dt.datetime.now(dt.timezone.utc)
+              require(email.utils.parsedate_to_datetime(release['Date']) <= now+dt.timedelta(minutes=5),'future release')
+              if 'Valid-Until' in release:
+                  require(email.utils.parsedate_to_datetime(release['Valid-Until'])>now,'expired release')
+              return release
+          
+          def index(fetcher, release, spec):
+              matches=[line.split() for line in release.get('SHA256','').splitlines() if line.strip()]
+              require([spec['sha256'],str(spec['size']),spec['path']] in matches,'index not bound to signed release')
+              compressed=fetcher.get(spec)
+              decoder=lzma.LZMADecompressor(memlimit=128*1024*1024)
+              raw=decoder.decompress(compressed,max_length=spec['decoded']['size']+1)
+              require(decoder.eof and not decoder.unused_data,'incomplete/trailing XZ')
+              checked(raw,spec['decoded'])
+              require([spec['decoded']['sha256'],str(spec['decoded']['size']),spec['decoded']['path']] in matches,'decoded index not signed')
+              return records(raw.decode('utf-8'))
+          
+          def keyring_data(blob, member):
+              require(blob.startswith(b'!<arch>\n'),'not Debian ar data')
+              pos=8; payload=None
+              while pos<len(blob):
+                  header=blob[pos:pos+60]; require(len(header)==60 and header[58:]==b'`\n','invalid ar header')
+                  size=int(header[48:58]); name=header[:16].decode().strip().rstrip('/')
+                  start=pos+60; require(start+size<=len(blob),'truncated ar member')
+                  if name=='data.tar.xz':
+                      require(payload is None,'duplicate data archive'); payload=blob[start:start+size]
+                  pos=start+size+(size%2)
+              require(payload is not None,'unsupported Debian data archive format')
+              dec=lzma.LZMADecompressor(memlimit=64*1024*1024)
+              raw=dec.decompress(payload,max_length=16*1024*1024+1)
+              require(dec.eof and not dec.unused_data and len(raw)<=16*1024*1024,'archive cap')
+              with tarfile.open(fileobj=io.BytesIO(raw),mode='r:') as archive:
+                  hits=[m for m in archive if m.name==member]
+                  require(len(hits)==1 and hits[0].isfile() and hits[0].size<=2*1024*1024,'unsafe/missing keyring member')
+                  require(member.startswith('./usr/share/keyrings/') and '..' not in pathlib.PurePosixPath(member).parts,'unsafe keyring path')
+                  return archive.extractfile(hits[0]).read()
+          
+          """Bootstrap entry point; no application source is required."""
+          def digest(data): return hashlib.sha256(data).hexdigest()
+          
+          def release_entry(release, path):
+              hits=[line.split() for line in release.get('SHA256','').splitlines() if line.strip() and line.split()[-1]==path]
+              require(len(hits)==1 and len(hits[0])==3,'missing/ambiguous signed index entry')
+              h,size,_=hits[0]
+              require(re.fullmatch('[a-f0-9]{64}',h) and size.isdecimal(),'invalid signed index identity')
+              return {'sha256':h,'size':int(size),'path':path}
+          
+          def trusted_fingerprints(text):
+              result=[line.split(':')[9] for line in text.splitlines() if line.startswith('fpr:')]
+              require(result and all(re.fullmatch('[A-F0-9]{40}',x) for x in result),'missing trusted fingerprints')
+              return sorted(set(result))
+          
+          def safe_package_path(path):
+              require(re.fullmatch(r'pool/universe/d/debian-archive-keyring/[A-Za-z0-9_+.~-]+\.deb',path),'unexpected package path')
+              return path
+          
+          def bootstrap():
+              require(sys.platform=='linux' and os.geteuid()!=0,'requires accepted hosted nonroot Linux')
+              require(os.environ.get('GITHUB_ACTIONS')=='true' and os.environ.get('ImageOS')=='ubuntu24','wrong runner')
+              require(os.environ.get('GITHUB_REPOSITORY')=='pprakhar049-lgtm/amc-debian-trust-verification','wrong repository')
+              require(os.environ.get('ImageVersion'),'missing runner image identity')
+              anchor='/usr/share/keyrings/ubuntu-archive-keyring.gpg'
+              tools={}
+              for path in ('/usr/bin/gpgv','/usr/bin/gpg',anchor):
+                  require(pathlib.Path(path).is_file(),'missing platform trust input')
+                  tools[path]=digest(pathlib.Path(path).read_bytes())
+              # Trust comes from accepted provisioning, not these self-reported hashes.
+              with tempfile.TemporaryDirectory(prefix='trust-bootstrap-') as temp:
+                  folder=pathlib.Path(temp)
+                  p=run(['/usr/bin/gpg','--batch','--no-options','--homedir',str(folder),'--with-colons','--show-keys',anchor])
+                  require(p.returncode==0,'cannot read provisioned trust anchor')
+                  accepted=trusted_fingerprints(p.stdout)
+                  fetcher=Fetcher(['archive.ubuntu.com'])
+                  # Bootstrap fetch cannot require a prior hash: authenticity is established
+                  # by gpgv using the already provisioned root, BEFORE parsing any fields.
+                  url='https://archive.ubuntu.com/ubuntu/dists/noble/InRelease'
+                  class NoRedirect(urllib.request.HTTPRedirectHandler):
+                      def redirect_request(self,*a,**k):return None
+                  with urllib.request.build_opener(NoRedirect).open(url,timeout=20) as response:
+                      raw=response.read(1024*1024+1)
+                  require(len(raw)<=1024*1024,'release size cap');fetcher.total=len(raw)
+                  rel=signature(raw,anchor,accepted,folder,'ubuntu')
+                  require(rel.get('Origin')=='Ubuntu' and rel.get('Codename')=='noble' and rel.get('Suite')=='noble','release identity drift')
+                  require('amd64' in rel.get('Architectures','').split() and 'universe' in rel.get('Components','').split(),'architecture/component drift')
+                  spec=release_entry(rel,'universe/binary-amd64/Packages.xz')
+                  spec['decoded']=release_entry(rel,'universe/binary-amd64/Packages')
+                  require(spec['decoded']['size']<=100*1024*1024,'decoded index cap')
+                  spec['url']='https://archive.ubuntu.com/ubuntu/dists/noble/universe/binary-amd64/by-hash/SHA256/'+spec['sha256']
+                  rows=index(fetcher,rel,spec)
+                  hits=[r for r in rows if r.get('Package')=='debian-archive-keyring']
+                  require(len(hits)==1,'missing/ambiguous keyring package')
+                  row=hits[0]
+                  require(row.get('Version')=='2023.4ubuntu1' and row.get('Architecture')=='all','keyring version/architecture drift')
+                  package={'url':'https://archive.ubuntu.com/ubuntu/'+safe_package_path(row['Filename']),'sha256':row['SHA256'],'size':int(row['Size'])}
+                  require(package['size']<=10*1024*1024,'keyring package cap')
+                  blob=fetcher.get(package)
+                  member='./usr/share/keyrings/debian-archive-keyring.gpg'
+                  key=keyring_data(blob,member)
+                  path=folder/'debian.gpg';path.write_bytes(key)
+                  p=run(['/usr/bin/gpg','--batch','--no-options','--homedir',str(folder),'--with-colons','--show-keys',str(path)])
+                  require(p.returncode==0,'cannot inspect authenticated key data')
+                  fps=trusted_fingerprints(p.stdout)
+                  expected={'B8B80B5B623EAB6AD8775C45B7C5D7D6350947F8','05AB90340C0C5E797F44A8C8254CF3B5AEC0A8F0','4D64FEC119C2029067D6E791F8D2585B8783D481'}
+                  require(expected.issubset(fps),'missing expected Debian key identity')
+                  versions={}
+                  for tool in ('/usr/bin/gpgv','/usr/bin/gpg'):
+                      p=run([tool,'--version']);require(p.returncode==0,'cannot record tool version');versions[tool]=p.stdout.splitlines()[0]
+                  receipt={'result':'PASS_BOOTSTRAP_ONLY','trustBasis':'OWNER_ACCEPTED_GITHUB_UBUNTU_PROVISIONING','imageVersion':os.environ['ImageVersion'],'workflowCommit':os.environ.get('GITHUB_SHA'),'runId':os.environ.get('GITHUB_RUN_ID'),'tools':tools,'versions':versions,'ubuntuAnchorFingerprints':accepted,'ubuntuRelease':{'url':url,'size':len(raw),'sha256':digest(raw)},'ubuntuIndex':spec,'keyringPackage':dict(package,version=row['Version'],architecture=row['Architecture']),'keyringMember':member,'keyringBytes':{'size':len(key),'sha256':digest(key)},'keyringFingerprints':fps,'debianInReleaseVerified':False,'compilerMetadataVerified':False,'installedImageContentsVerified':False,'mainLocksAutomaticallyUpdated':False}
+                  # Emit only after normal TemporaryDirectory cleanup succeeds.
+              print('BOOTSTRAP_RECEIPT='+json.dumps(receipt,sort_keys=True))
+          
+          if __name__=='__main__':
+              try:bootstrap()
+              except Blocked as exc:print('BLOCKED:',exc);sys.exit(78)
+              except Exception as exc:print('FAIL:',type(exc).__name__,str(exc));sys.exit(1)
+          
+          PY
+          python3 -I -S bootstrap.py
