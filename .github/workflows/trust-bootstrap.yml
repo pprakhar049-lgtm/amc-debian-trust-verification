@@ -121,13 +121,27 @@ jobs:
                   require(email.utils.parsedate_to_datetime(release['Valid-Until'])>now,'expired release')
               return release
           
+          def decode_index_xz(compressed, expected_size):
+              require(isinstance(expected_size,int) and 0 < expected_size <= 100*1024*1024,'invalid output cap')
+              pending=compressed; chunks=[]; total=0; streams=0
+              while pending:
+                  streams+=1
+                  require(streams<=16,'XZ stream count cap')
+                  decoder=lzma.LZMADecompressor(memlimit=128*1024*1024)
+                  part=decoder.decompress(pending,max_length=expected_size-total+1)
+                  total+=len(part)
+                  require(total<=expected_size,'oversize XZ output')
+                  require(decoder.eof,'incomplete XZ stream')
+                  chunks.append(part)
+                  pending=decoder.unused_data
+              require(streams>0 and total==expected_size,'incomplete XZ output')
+              return b''.join(chunks)
+          
           def index(fetcher, release, spec):
               matches=[line.split() for line in release.get('SHA256','').splitlines() if line.strip()]
               require([spec['sha256'],str(spec['size']),spec['path']] in matches,'index not bound to signed release')
               compressed=fetcher.get(spec)
-              decoder=lzma.LZMADecompressor(memlimit=128*1024*1024)
-              raw=decoder.decompress(compressed,max_length=spec['decoded']['size']+1)
-              require(decoder.eof and not decoder.unused_data,'incomplete/trailing XZ')
+              raw=decode_index_xz(compressed,spec['decoded']['size'])
               checked(raw,spec['decoded'])
               require([spec['decoded']['sha256'],str(spec['decoded']['size']),spec['decoded']['path']] in matches,'decoded index not signed')
               return records(raw.decode('utf-8'))
