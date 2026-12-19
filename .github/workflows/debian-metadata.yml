@@ -1596,15 +1596,85 @@ jobs:
               return row
           
           def valid_status(code, status, accepted):
+              """Accept authorized signatures plus only paired, additional missing keys.
+          
+              Each NEWSIG is a separate signature on the one gpgv input document.
+              Unavailable signatures remain UNVERIFIED and never authorize a document.
+              """
               require(accepted and all(re.fullmatch('[A-F0-9]{40}', x) for x in accepted), 'missing signer identity')
-              if code or re.search(r'\b(BADSIG|ERRSIG|NO_PUBKEY|REVKEYSIG|EXPKEYSIG|EXPSIG|FAILURE)\b',status):
-                  raise Failed('signature failure')
-              vals=[line.split()[2:] for line in status.splitlines() if line.startswith('[GNUPG:] VALIDSIG ')]
-              require(vals, 'missing VALIDSIG')
-              for fields in vals:
-                  require(len(fields)>=10, 'incomplete signature status')
-                  require(fields[0] in accepted or fields[9] in accepted, 'unexpected signer')
-                  require(fields[7] in ('8','9','10','11'), 'unapproved signature hash algorithm')
+              require(type(code) is int and code in (0, 2), 'unexplained gpgv exit')
+              require(isinstance(status, str) and 0 < len(status) <= 1024*1024, 'invalid signature status size')
+              now=int(dt.datetime.now(dt.timezone.utc).timestamp())
+              groups=[]; current=None; pending=None
+              fatal={'BADSIG','REVKEYSIG','EXPKEYSIG','EXPSIG','KEYREVOKED','KEYEXPIRED',
+                     'SIGEXPIRED','FAILURE','ERROR','NODATA','BADARMOR','UNEXPECTED','TRUST_NEVER'}
+              def fingerprint(value):
+                  return re.fullmatch('[A-F0-9]{40}', value) is not None
+              def keyid(value):
+                  return re.fullmatch('(?:[A-F0-9]{16}|[A-F0-9]{40})', value) is not None
+              def epoch(value):
+                  require(value.isdecimal() and len(value)<=12, 'invalid signature timestamp')
+                  return int(value)
+              def date(value):
+                  try: return dt.date.fromisoformat(value)
+                  except ValueError: raise Blocked('invalid signature date')
+              for line in status.splitlines():
+                  if not line: continue
+                  require(line.startswith('[GNUPG:] ') and not any(ord(c)<32 for c in line), 'malformed status record')
+                  fields=line[9:].split(); require(fields, 'empty status record')
+                  tag,args=fields[0],fields[1:]
+                  if tag in fatal: raise Failed('fatal signature status: '+tag)
+                  require(pending is None or tag=='NO_PUBKEY', 'unpaired missing-key error')
+                  if tag=='NEWSIG':
+                      require(len(groups)<16, 'signature count cap')
+                      current={}; groups.append(current); continue
+                  require(current is not None, 'signature status without NEWSIG')
+                  if tag=='KEY_CONSIDERED':
+                      require(len(args)==2 and fingerprint(args[0]) and args[1] in ('0','1'), 'invalid/unusable considered key')
+                  elif tag=='SIG_ID':
+                      require('id' not in current and len(args)==3 and re.fullmatch('[A-Za-z0-9+/=]+',args[0]), 'malformed signature ID')
+                      date(args[1]); epoch(args[2]); current['id']=args
+                  elif tag=='GOODSIG':
+                      require(not any(k in current for k in ('good','valid','error','missing')), 'duplicate/mixed signature outcome')
+                      require(len(args)>=2 and keyid(args[0]), 'malformed GOODSIG')
+                      current['good']=args[0]
+                  elif tag=='VALIDSIG':
+                      require('good' in current and not any(k in current for k in ('valid','error','missing')), 'unpaired/duplicate VALIDSIG')
+                      require(len(args)==10 and fingerprint(args[0]) and fingerprint(args[9]), 'incomplete VALIDSIG')
+                      require(args[0].endswith(current['good']), 'GOODSIG/VALIDSIG identity mismatch')
+                      require(args[9] in accepted, 'unauthorized primary signer')
+                      require(args[4]=='4' and args[5]=='0' and args[6] in ('1','19','22') and args[7] in ('8','9','10','11') and args[8]=='01', 'unapproved signature parameters')
+                      created=epoch(args[2]); expiry=epoch(args[3])
+                      require(created<=now+300 and (expiry==0 or expiry>max(now,created)), 'future/expired signature')
+                      require(date(args[1])==dt.datetime.fromtimestamp(created,dt.timezone.utc).date(), 'signature date mismatch')
+                      if 'id' in current: require(current['id'][1:]==[args[1],args[2]], 'signature ID timestamp mismatch')
+                      current['valid']={'signingFingerprint':args[0],'primaryFingerprint':args[9],'publicKeyAlgorithm':args[6],'hashAlgorithm':args[7]}
+                  elif tag=='ERRSIG':
+                      require(not any(k in current for k in ('good','valid','error','missing','id')), 'mixed signature error/outcome')
+                      require(len(args) in (6,7) and keyid(args[0]), 'malformed ERRSIG')
+                      require(args[1] in ('1','19','22') and args[2] in ('8','9','10','11') and args[3]=='01' and args[5]=='9', 'error is not approved missing-key condition')
+                      epoch(args[4])
+                      if len(args)==7: require(args[6]=='-' or (fingerprint(args[6]) and args[6].endswith(args[0])), 'ERRSIG fingerprint mismatch')
+                      current['error']=args[0]; pending=args[0]
+                  elif tag=='NO_PUBKEY':
+                      require(len(args)==1 and keyid(args[0]) and pending==args[0] and current.get('error')==args[0], 'unpaired/mismatched NO_PUBKEY')
+                      require('missing' not in current and not any(k in current for k in ('good','valid')), 'mixed/duplicate missing-key status')
+                      current['missing']=args[0]; pending=None
+                  else:
+                      raise Blocked('unexpected signature status: '+tag)
+              require(pending is None and groups, 'incomplete signature status')
+              valid=[]; missing=[]
+              for group in groups:
+                  if 'valid' in group:
+                      require('good' in group and not any(k in group for k in ('missing','error')), 'mixed signature result')
+                      valid.append(group['valid'])
+                  else:
+                      require('missing' in group and group.get('error')==group['missing'] and set(group)=={'error','missing'}, 'incomplete signature outcome')
+                      missing.append(group['missing'])
+              require(valid, 'missing authenticated authorized signature')
+              require(code==(2 if missing else 0), 'gpgv exit not explained by missing-key-only statuses')
+              return {'policy':'AUTHORIZED_VALID_PLUS_ADDITIONAL_MISSING_KEY_ONLY',
+                      'authorizedSignatures':valid,'additionalUnverifiedKeyIds':missing}
           
           class Fetcher:
               def __init__(self, hosts): self.hosts=set(hosts); self.total=0
@@ -1633,7 +1703,8 @@ jobs:
               src.write_bytes(data)
               proc=run(['/usr/bin/gpgv','--homedir',str(folder),'--status-fd','1','--keyring',str(keyring),'--output',str(out),str(src)])
               print(proc.stdout); print(proc.stderr)
-              valid_status(proc.returncode,proc.stdout,accepted)
+              decision=valid_status(proc.returncode,proc.stdout,accepted)
+              print(json.dumps({'signaturePolicy':decision,'inReleaseSha256':hashlib.sha256(data).hexdigest()},sort_keys=True))
               release=records(out.read_text())[0]
               now=dt.datetime.now(dt.timezone.utc)
               require(email.utils.parsedate_to_datetime(release['Date']) <= now+dt.timedelta(minutes=5),'future release')
